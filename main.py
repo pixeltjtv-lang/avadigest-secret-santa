@@ -322,24 +322,27 @@ async def redraw(message: Message):
         )
         return
 
+ 
     gifts_count = db.execute(
         "SELECT COUNT(*) FROM gifts"
     ).fetchone()[0]
 
-    if gifts_count > 0:
+    active_gifts = db.execute(
+        "SELECT COUNT(*) FROM users WHERE gift_mode = 1"
+    ).fetchone()[0]
+
+    if gifts_count > 0 or active_gifts > 0:
         await message.answer(
             "Сброс невозможен!\n\n"
-            f"Участники уже отправили {gifts_count} "
-            "сообщений с подарками.\n"
-            "Сначала необходимо разобраться с отправленными подарками."
+            f"Отправлено сообщений с подарками: {gifts_count}\n"
+            f"Участников в режиме отправки: {active_gifts}\n\n"
+            "Сначала необходимо завершить или отменить отправку подарков."
         )
         return
-
     db.execute(
         "UPDATE users SET recipient = NULL"
     )
     db.commit()
-
     set_setting("draw_done", "0")
 
     await message.answer(
