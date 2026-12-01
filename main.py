@@ -17,7 +17,7 @@ from aiogram.types import Message
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 TZ = ZoneInfo("Europe/Moscow")
-
+MAX_PARTICIPANTS = 20
 REG_START = datetime(2026, 12, 1, 0, 0, tzinfo=TZ)
 REG_END = datetime(2026, 12, 5, 0, 0, tzinfo=TZ)
 DELIVERY_AT = datetime(2027, 1, 1, 0, 0, tzinfo=TZ)
