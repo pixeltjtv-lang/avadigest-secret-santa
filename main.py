@@ -317,6 +317,30 @@ async def show_pairs(message: Message):
 
     await message.answer("\n".join(result))
 
+@dp.message(Command("admin"))
+async def admin_panel(message: Message):
+    if not is_admin(message):
+        return
+
+    participants = db.execute(
+        "SELECT COUNT(*) FROM users"
+    ).fetchone()[0]
+
+    senders = db.execute(
+        "SELECT COUNT(DISTINCT sender) FROM gifts"
+    ).fetchone()[0]
+
+    await message.answer(
+        "AVA DIGEST — ADMIN PANEL\n\n"
+        f"Участников: {participants}\n"
+        f"Участников, отправивших подарки: {senders}\n"
+        f"Жеребьёвка: "
+        f"{'проведена' if setting('draw_done') == '1' else 'не проведена'}\n\n"
+        "Команды:\n"
+        "/pairs — просмотр всех пар\n"
+        "/draw — провести жеребьёвку"
+    )
+
 # SAVE GIFT MESSAGES
 @dp.message(F.text | F.photo | F.video | F.animation | F.document | F.audio | F.voice | F.video_note | F.sticker)
 async def receive_gift(message: Message):
