@@ -99,13 +99,15 @@ async def start(message: Message):
         )
         return
 
-    if not (REG_START <= now < REG_END):
-        await message.answer(
-            "Регистрация в Тайном Санте откроется 1 декабря 2026 "
-            "и завершится 4 декабря 2026.\n\n"
-            "Возвращайся в период регистрации!"
-        )
-        return
+ if setting("registration_open") != "1":
+    await message.answer("Регистрация сейчас закрыта.")
+    return
+
+count = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+if count >= MAX_PARTICIPANTS:
+    await message.answer("К сожалению, все 20 мест уже заняты!")
+    return
 
     db.execute(
         "INSERT INTO users (id, name, username) VALUES (?, ?, ?)",
