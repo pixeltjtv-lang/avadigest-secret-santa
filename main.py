@@ -341,6 +341,78 @@ async def admin_panel(message: Message):
         "/draw — провести жеребьёвку"
     )
 
+# PARTICIPANTS LIST
+@dp.message(Command("participants"))
+async def list_participants(message: Message):
+    if not is_admin(message):
+        return
+
+    rows = db.execute(
+        "SELECT id, name, username FROM users ORDER BY name"
+    ).fetchall()
+
+    if not rows:
+        await message.answer("Участников пока нет.")
+        return
+
+    result = ["СПИСОК УЧАСТНИКОВ:\n"]
+
+    for user_id, name, username in rows:
+        label = f"@{username}" if username else "без username"
+        result.append(f"{name} — {label}\nID: {user_id}")
+
+    await message.answer("\n\n".join(result))
+
+
+# REMOVE PARTICIPANT
+@dp.message(Command("remove"))
+async def remove_participant(message: Message):
+    if not is_admin(message):
+        return
+
+    if setting("draw_done"):
+        await message.answer(
+            "После жеребьёвки удаление участников заблокировано."
+        )
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer(
+            "Укажи Telegram ID участника.\n"
+            "Сначала используй /participants,\n"
+            "затем /remove ID"
+        )
+        return
+
+    user_id = int(parts[1])
+
+    row = db.execute(
+        "SELECT name FROM users WHERE id = ?",
+        (user_id,)
+    ).fetchone()
+
+    if not row:
+        await message.answer("Участник с таким ID не найден.")
+        return
+
+    db.execute(
+        "UPDATE users SET recipient = NULL WHERE recipient = ?",
+        (user_id,)
+    )
+
+    db.execute(
+        "DELETE FROM users WHERE id = ?",
+        (user_id,)
+    )
+
+    db.commit()
+
+    await message.answer(
+        f"Участник {row[0]} удалён из списка."
+    )
+
 # SAVE GIFT MESSAGES
 @dp.message(F.text | F.photo | F.video | F.animation | F.document | F.audio | F.voice | F.video_note | F.sticker)
 async def receive_gift(message: Message):
