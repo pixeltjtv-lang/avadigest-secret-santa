@@ -303,6 +303,53 @@ async def stop_gift(message: Message):
     await message.answer("Режим отправки подарка выключен.")
 
 
+# REDRAW — безопасный сброс настоящей жеребьёвки
+@dp.message(Command("redraw"))
+async def redraw(message: Message):
+    if not is_admin(message):
+        return
+
+    if message.chat.type != "private":
+        await message.answer(
+            "Используй эту команду в личном чате с ботом."
+        )
+        return
+
+    if setting("draw_done") != "1":
+        await message.answer(
+            "Жеребьёвка ещё не проводилась. "
+            "Сбрасывать нечего."
+        )
+        return
+
+    gifts_count = db.execute(
+        "SELECT COUNT(*) FROM gifts"
+    ).fetchone()[0]
+
+    if gifts_count > 0:
+        await message.answer(
+            "Сброс невозможен!\n\n"
+            f"Участники уже отправили {gifts_count} "
+            "сообщений с подарками.\n"
+            "Сначала необходимо разобраться с отправленными подарками."
+        )
+        return
+
+    db.execute(
+        "UPDATE users SET recipient = NULL"
+    )
+    db.commit()
+
+    set_setting("draw_done", "0")
+
+    await message.answer(
+        "СТАРАЯ ЖЕРЕБЬЁВКА ОТМЕНЕНА!\n\n"
+        "Все прежние пары сброшены.\n"
+        "Участники снова смогут узнать получателя "
+        "после следующей жеребьёвки.\n\n"
+        "Для новой жеребьёвки используй /draw."
+    )
+
 @dp.message(Command("pairs"))
 async def show_pairs(message: Message):
     if not is_admin(message):
