@@ -99,14 +99,14 @@ async def start(message: Message):
         )
         return
 
-if setting("registration_open") != "1":
+    if setting("registration_open") != "1":
     await message.answer("Регистрация сейчас закрыта.")
     return
-
-count = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-
-if count >= MAX_PARTICIPANTS:
-    await message.answer("К сожалению, все 20 мест уже заняты!")
+    
+    count = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    
+    if count >= MAX_PARTICIPANTS:
+    await message.answer("Все 20 мест уже заняты!")
     return
 
     db.execute(
