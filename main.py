@@ -277,6 +277,46 @@ async def stop_gift(message: Message):
     await message.answer("Режим отправки подарка выключен.")
 
 
+@dp.message(Command("pairs"))
+async def show_pairs(message: Message):
+    if not is_admin(message):
+        return
+
+    if message.chat.type != "private":
+        await message.answer(
+            "Открой личный чат с ботом для просмотра пар."
+        )
+        return
+
+    rows = db.execute("""
+        SELECT giver.name, giver.username,
+               receiver.name, receiver.username
+        FROM users AS giver
+        JOIN users AS receiver
+            ON giver.recipient = receiver.id
+        ORDER BY giver.name
+    """).fetchall()
+
+    if not rows:
+        await message.answer("Пары пока не найдены.")
+        return
+
+    result = ["🎅 ПОЛНЫЙ СПИСОК ПАР:\n"]
+
+    for giver, giver_username, receiver, receiver_username in rows:
+        giver_label = giver
+        receiver_label = receiver
+
+        if giver_username:
+            giver_label += f" (@{giver_username})"
+
+        if receiver_username:
+            receiver_label += f" (@{receiver_username})"
+
+        result.append(f"{giver_label} → {receiver_label}")
+
+    await message.answer("\n".join(result))
+
 # SAVE GIFT MESSAGES
 @dp.message(F.text | F.photo | F.video | F.animation | F.document | F.audio | F.voice | F.video_note | F.sticker)
 async def receive_gift(message: Message):
