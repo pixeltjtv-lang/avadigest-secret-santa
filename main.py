@@ -99,7 +99,7 @@ async def start(message: Message):
         )
         return
 
- if setting("registration_open") != "1":
+if setting("registration_open") != "1":
     await message.answer("Регистрация сейчас закрыта.")
     return
 
