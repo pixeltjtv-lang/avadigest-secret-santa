@@ -213,7 +213,30 @@ async def test_draw(message: Message):
         )
 
     await message.answer("\n".join(result))
+# TEST REDRAW — повторная тестовая жеребьёвка
+@dp.message(Command("testredraw"))
+async def test_redraw(message: Message):
+    if not is_admin(message):
+        return
 
+    users = db.execute(
+        "SELECT id, name FROM users ORDER BY id"
+    ).fetchall()
+
+    if len(users) < 2:
+        await message.answer("Для жеребьёвки нужно минимум 2 участника.")
+        return
+
+    shuffled = list(users)
+    random.SystemRandom().shuffle(shuffled)
+
+    result = ["ПОВТОРНАЯ ТЕСТОВАЯ ЖЕРЕБЬЁВКА\n"]
+
+    for i, sender in enumerate(shuffled):
+        recipient = shuffled[(i + 1) % len(shuffled)]
+        result.append(f"{sender[1]} → {recipient[1]}")
+
+    await message.answer("\n".join(result))
 @dp.message(Command("myrecipient"))
 async def my_recipient(message: Message):
     if not registered(message.from_user.id):
