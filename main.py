@@ -3,6 +3,7 @@ import asyncio
 import sqlite3
 import random
 import re
+import unicodedata
 import logging
 from pathlib import Path
 from datetime import datetime
@@ -45,6 +46,16 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS wishlists (user_id INTEGER PRIMARY KEY, wish TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS notes (sender INTEGER PRIMARY KEY, note TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS note_delivery (sender INTEGER PRIMARY KEY, delivered INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS blocked_words (word TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS daily_messages (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ sender_id INTEGER NOT NULL,
+ recipient_id INTEGER NOT NULL,
+ direction TEXT NOT NULL,
+ sent_date TEXT NOT NULL,
+ message_text TEXT NOT NULL,
+ UNIQUE(sender_id, direction, sent_date)
+);
 """)
 db.commit()
 
@@ -117,6 +128,7 @@ MAIN_MENU = ReplyKeyboardMarkup(
         [KeyboardButton(text="🎄 Мой статус"), KeyboardButton(text="🎁 Мой получатель")],
         [KeyboardButton(text="💌 Мой вишлист"), KeyboardButton(text="📦 Отправить подарок")],
         [KeyboardButton(text="✉️ Тайная записка"), KeyboardButton(text="🗓 Новогодний календарь")],
+        [KeyboardButton(text="💬 Написать своему Санте"), KeyboardButton(text="💬 Написать получателю")],
         [KeyboardButton(text="🔮 Предсказание"), KeyboardButton(text="📜 Правила"), KeyboardButton(text="❓ Помощь")],
     ],
     resize_keyboard=True,
@@ -140,6 +152,33 @@ def arg(message):
     text = message.text or message.caption or ""
     parts = text.split(maxsplit=1)
     return parts[1].strip() if len(parts) > 1 else ""
+
+
+def word_tokens(value):
+    return re.findall(r"\w+", unicodedata.normalize("NFKC", value).casefold(), flags=re.UNICODE)
+
+
+def find_blocked_term(text):
+    text_tokens = word_tokens(text)
+    if not text_tokens:
+        return None
+    terms = {row[0] for row in db.execute("SELECT word FROM blocked_words").fetchall()}
+    # Имена и Telegram-ники участников добавляются в фильтр автоматически.
+    for name, username in db.execute("SELECT name, username FROM users").fetchall():
+        if name:
+            terms.add(name)
+            terms.update(token for token in word_tokens(name) if len(token) >= 3)
+        if username:
+            terms.add(username.lstrip("@"))
+    for term in terms:
+        tokens = word_tokens(term)
+        if not tokens:
+            continue
+        size = len(tokens)
+        for i in range(len(text_tokens) - size + 1):
+            if text_tokens[i:i + size] == tokens:
+                return term
+    return None
 
 
 async def admin_check(message):
@@ -238,7 +277,10 @@ async def help_cmd(message: Message):
         "/wishlist — добавить/посмотреть пожелания\n/recipientwish — пожелания получателя\n"
         "/gift — отправить подарок\n/finishgift — закончить отправку\n"
         "/stopgift — выключить режим отправки\n/giftstatus — статус подарка\n"
-        "/mygifts — статистика подарков\n/note текст — тайная записка\n/calendar — обратный отсчёт\n"
+        "/mygifts — статистика подарков\n/note текст — тайная записка\n"
+        "/tosanta текст — написать своему Санте (1 раз в сутки)\n"
+        "/torecipient текст — написать получателю (1 раз в сутки)\n"
+        "/calendar — обратный отсчёт\n"
         "/fortune — предсказание\n/rules — правила\n\n"
     )
     if is_admin(message):
@@ -249,7 +291,11 @@ async def help_cmd(message: Message):
             "/pairs — все пары\n/participants — список участников\n/readiness — готовность к подаркам\n"
             "/remove ID — удалить участника\n/admin /stats — статистика\n"
             "/announce ТЕКСТ — рассылка\n/backup — создать резервную копию\n"
-            "/emergency — экстренная проверка состояния\n/reveal — раскрытие после 2 января\n"
+            "/emergency — экстренная проверка состояния\n"
+            "/blockword СЛОВО — добавить запретное слово\n"
+            "/unblockword СЛОВО — убрать запретное слово\n"
+            "/blockwords — список запретных слов\n"
+            "/reveal — раскрытие после 2 января\n"
         )
     await message.answer(s, reply_markup=MAIN_MENU)
 
@@ -480,6 +526,130 @@ async def secret_note(message: Message):
     await message.answer("Тайная записка сохранена. Она будет доставлена анонимно вместе с подарком.", reply_markup=MAIN_MENU)
 
 
+async def send_anonymous_daily_message(message: Message, direction: str):
+    uid = message.from_user.id
+    if not registered(uid):
+        await message.answer("Сначала зарегистрируйся через /start.")
+        return
+    if setting("draw_done") != "1":
+        await message.answer("Анонимные сообщения станут доступны после настоящей жеребьёвки.")
+        return
+    if datetime.now(TZ) >= DELIVERY_AT:
+        await message.answer("Обмен анонимными сообщениями завершён.")
+        return
+
+    if direction == "to_santa":
+        target = db.execute("SELECT id FROM users WHERE recipient=?", (uid,)).fetchone()
+        direction_label = "своему Тайному Санте"
+    else:
+        target = db.execute("SELECT recipient FROM users WHERE id=?", (uid,)).fetchone()
+        direction_label = "своему получателю"
+    if not target or not target[0]:
+        await message.answer("Не удалось определить адресата. Напиши организаторам.")
+        return
+
+    text = arg(message)
+    if not text:
+        command = "/tosanta" if direction == "to_santa" else "/torecipient"
+        await message.answer(
+            f"Напиши сообщение командой:\n{command} текст сообщения\n\n"
+            "Одно сообщение в сутки в каждую сторону. Сообщение придёт анонимно."
+        )
+        return
+    if len(text) > 500:
+        await message.answer("Сообщение слишком длинное. Максимум — 500 символов.")
+        return
+
+    blocked = find_blocked_term(text)
+    if blocked:
+        await message.answer(
+            "Сообщение не отправлено: обнаружено запрещённое имя или ник. "
+            "Переформулируй текст — дневной лимит не потрачен."
+        )
+        return
+
+    today = datetime.now(TZ).date().isoformat()
+    try:
+        cur = db.execute(
+            """INSERT OR IGNORE INTO daily_messages
+               (sender_id, recipient_id, direction, sent_date, message_text)
+               VALUES (?, ?, ?, ?, ?)""",
+            (uid, target[0], direction, today, text),
+        )
+        if cur.rowcount == 0:
+            db.rollback()
+            await message.answer(
+                f"Сегодня ты уже отправлял сообщение {direction_label}. "
+                "Следующее можно отправить после 00:00 по московскому времени."
+            )
+            return
+        await bot.send_message(
+            target[0],
+            "💌 ТЕБЕ ПРИШЛО АНОНИМНОЕ СООБЩЕНИЕ ОТ ТВОЕГО ТАЙНОГО САНТЫ:\n\n" + text
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        log.exception("Anonymous daily message failed: sender=%s direction=%s", uid, direction)
+        await message.answer("Не получилось отправить сообщение. Попробуй ещё раз позже.")
+        return
+
+    await message.answer(
+        f"Твоё анонимное сообщение отправлено {direction_label}! "
+        "Следующее в этом направлении можно будет отправить завтра после 00:00 МСК."
+    )
+
+
+@dp.message(Command("tosanta"))
+async def message_to_santa(message: Message):
+    await send_anonymous_daily_message(message, "to_santa")
+
+
+@dp.message(Command("torecipient"))
+async def message_to_recipient(message: Message):
+    await send_anonymous_daily_message(message, "to_recipient")
+
+
+@dp.message(Command("blockword"))
+async def add_blocked_word(message: Message):
+    if not await admin_check(message):
+        return
+    raw_words = arg(message).strip()
+    if not raw_words:
+        await message.answer("Использование: /blockword Ник1, Ник2, Имя Фамилия")
+        return
+    words = [item.strip() for item in re.split(r"[,;]", raw_words) if item.strip()]
+    if not words or any(len(word) > 80 for word in words):
+        await message.answer("Каждое слово или имя должно быть не длиннее 80 символов.")
+        return
+    db.executemany("INSERT OR IGNORE INTO blocked_words(word) VALUES (?)", [(word,) for word in words])
+    db.commit()
+    await message.answer("Добавлено в список запретов:\\n" + "\\n".join(words))
+
+
+@dp.message(Command("unblockword"))
+async def remove_blocked_word(message: Message):
+    if not await admin_check(message):
+        return
+    word = arg(message).strip()
+    if not word:
+        await message.answer("Использование: /unblockword игровой_ник_или_имя")
+        return
+    db.execute("DELETE FROM blocked_words WHERE word=?", (word,))
+    db.commit()
+    await message.answer(f"Удалено из ручного списка запретов: {word}")
+
+
+@dp.message(Command("blockwords"))
+async def list_blocked_words(message: Message):
+    if not await admin_check(message):
+        return
+    words = [r[0] for r in db.execute("SELECT word FROM blocked_words ORDER BY word").fetchall()]
+    lines = ["РУЧНЫЕ ЗАПРЕЩЁННЫЕ СЛОВА:", *(words or ["Пока список пуст."]),
+             "", "Имена и Telegram-ники зарегистрированных участников проверяются автоматически."]
+    await send_long(message.chat.id, "\n".join(lines))
+
+
 @dp.message(F.text == "🎄 Мой статус")
 async def menu_status(message: Message):
     uid = message.from_user.id
@@ -540,6 +710,16 @@ async def menu_rules(message: Message):
 @dp.message(F.text == "❓ Помощь")
 async def menu_help(message: Message):
     await help_cmd(message)
+
+
+@dp.message(F.text == "💬 Написать своему Санте")
+async def menu_message_santa(message: Message):
+    await message.answer("Чтобы написать своему Тайному Санте, отправь:\n/tosanta текст сообщения")
+
+
+@dp.message(F.text == "💬 Написать получателю")
+async def menu_message_recipient(message: Message):
+    await message.answer("Чтобы написать своему получателю, отправь:\n/torecipient текст сообщения")
 
 
 # RESET DRAW — preserve participants, block if gifts exist
