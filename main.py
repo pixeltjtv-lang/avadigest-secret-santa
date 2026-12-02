@@ -368,25 +368,6 @@ async def mygifts(message: Message):
     await message.answer(f"Отправлено сообщений: {sent}\nПолучено сообщений: {received}")
 
 
-# This catch-all must remain below every command handler.
-@dp.message(F.text | F.photo | F.video | F.animation | F.document | F.audio | F.voice | F.video_note | F.sticker)
-async def receive_gift(message: Message):
-    if not message.from_user:
-        return
-    row = db.execute("SELECT recipient,gift_mode FROM users WHERE id=?", (message.from_user.id,)).fetchone()
-    if not row or not row[0] or not row[1]:
-        return
-    if datetime.now(TZ) >= DELIVERY_AT:
-        await message.answer("Приём подарков завершён.")
-        return
-    db.execute(
-        "INSERT INTO gifts (sender,chat_id,message_id,delivered) VALUES (?,?,?,0)",
-        (message.from_user.id, message.chat.id, message.message_id)
-    )
-    db.commit()
-    await message.answer("Сохранено! Можешь отправить следующее сообщение или /finishgift.")
-
-
 # RESET DRAW — preserve participants, block if gifts exist
 @dp.message(Command("redraw", "resetdraw"))
 async def redraw(message: Message):
@@ -552,6 +533,25 @@ async def reveal_command(message: Message):
         await message.answer("Раскрытие запланировано на 2 января 2027 года, 00:00 по Москве.")
         return
     await message.answer(await reveal_santas())
+
+
+# This catch-all must remain below every command handler.
+@dp.message(F.text | F.photo | F.video | F.animation | F.document | F.audio | F.voice | F.video_note | F.sticker)
+async def receive_gift(message: Message):
+    if not message.from_user:
+        return
+    row = db.execute("SELECT recipient,gift_mode FROM users WHERE id=?", (message.from_user.id,)).fetchone()
+    if not row or not row[0] or not row[1]:
+        return
+    if datetime.now(TZ) >= DELIVERY_AT:
+        await message.answer("Приём подарков завершён.")
+        return
+    db.execute(
+        "INSERT INTO gifts (sender,chat_id,message_id,delivered) VALUES (?,?,?,0)",
+        (message.from_user.id, message.chat.id, message.message_id)
+    )
+    db.commit()
+    await message.answer("Сохранено! Можешь отправить следующее сообщение или /finishgift.")
 
 
 # AUTOMATIC DELIVERY AND REVEAL
