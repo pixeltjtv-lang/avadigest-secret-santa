@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 
 # SETTINGS
 TOKEN = os.getenv("BOT_TOKEN")
@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS gifts (
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS wishlists (user_id INTEGER PRIMARY KEY, wish TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notes (sender INTEGER PRIMARY KEY, note TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS note_delivery (sender INTEGER PRIMARY KEY, delivered INTEGER DEFAULT 0);
 """)
 db.commit()
 
@@ -64,6 +66,17 @@ for key, value in (("registration_open", "1"), ("draw_done", "0"),
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
+
+MAIN_MENU = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🎄 Мой статус"), KeyboardButton(text="🎁 Мой получатель")],
+        [KeyboardButton(text="💌 Мой вишлист"), KeyboardButton(text="📦 Отправить подарок")],
+        [KeyboardButton(text="✉️ Тайная записка"), KeyboardButton(text="🗓 Новогодний календарь")],
+        [KeyboardButton(text="🔮 Предсказание"), KeyboardButton(text="📜 Правила"), KeyboardButton(text="❓ Помощь")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Выбери действие…",
+)
 
 
 def is_admin(message):
@@ -112,24 +125,24 @@ async def start(message: Message):
     if not u:
         return
     if registered(u.id):
-        await message.answer("Ты уже зарегистрирован в AVA DIGEST SECRET SANTA!\nИспользуй /help.")
+        await message.answer("Ты уже зарегистрирован в AVA DIGEST SECRET SANTA!\nВыбирай действие в меню ниже.", reply_markup=MAIN_MENU)
         return
     if setting("draw_done") == "1":
-        await message.answer("Регистрация завершена: жеребьёвка уже проведена.")
+        await message.answer("Регистрация завершена: жеребьёвка уже проведена.", reply_markup=MAIN_MENU)
         return
     if setting("registration_open") != "1":
-        await message.answer("Регистрация сейчас закрыта.")
+        await message.answer("Регистрация сейчас закрыта.", reply_markup=MAIN_MENU)
         return
     n = count_users()
     if n >= MAX_PARTICIPANTS:
-        await message.answer(f"Все {MAX_PARTICIPANTS} мест уже заняты!")
+        await message.answer(f"Все {MAX_PARTICIPANTS} мест уже заняты!", reply_markup=MAIN_MENU)
         return
     db.execute("INSERT INTO users (id,name,username) VALUES (?,?,?)",
                (u.id, u.full_name, u.username))
     db.commit()
     await message.answer(
         "Добро пожаловать в AVA DIGEST SECRET SANTA!\n"
-        f"Ты зарегистрирован. Участников: {n+1}/{MAX_PARTICIPANTS}."
+        f"Ты зарегистрирован. Участников: {n+1}/{MAX_PARTICIPANTS}.", reply_markup=MAIN_MENU
     )
 
 
@@ -169,7 +182,7 @@ async def status(message: Message):
             f"Доставка: {setting('delivery_done')}\nРаскрытие: {setting('reveal_done')}"
         )
     else:
-        await message.answer(f"Регистрация {reg}. Участников: {n}/{MAX_PARTICIPANTS}.")
+        await message.answer(f"Регистрация {reg}. Участников: {n}/{MAX_PARTICIPANTS}.", reply_markup=MAIN_MENU)
 
 
 @dp.message(Command("help"))
@@ -180,18 +193,19 @@ async def help_cmd(message: Message):
         "/wishlist — добавить/посмотреть пожелания\n/recipientwish — пожелания получателя\n"
         "/gift — отправить подарок\n/finishgift — закончить отправку\n"
         "/stopgift — выключить режим отправки\n/giftstatus — статус подарка\n"
-        "/mygifts — статистика подарков\n/fortune — предсказание\n/rules — правила\n\n"
+        "/mygifts — статистика подарков\n/note текст — тайная записка\n/calendar — обратный отсчёт\n"
+        "/fortune — предсказание\n/rules — правила\n\n"
     )
     if is_admin(message):
         s += (
             "Администратору:\n/open /close /status — регистрация\n"
             "/draw — настоящая жеребьёвка\n/testdraw /testredraw — тестовые жеребьёвки\n"
             "/redraw или /resetdraw — сброс настоящей жеребьёвки\n"
-            "/pairs — все пары\n/participants — список участников\n"
+            "/pairs — все пары\n/participants — список участников\n/readiness — готовность к подаркам\n"
             "/remove ID — удалить участника\n/admin /stats — статистика\n"
             "/announce ТЕКСТ — рассылка\n/reveal — раскрытие после 2 января\n"
         )
-    await message.answer(s)
+    await message.answer(s, reply_markup=MAIN_MENU)
 
 
 @dp.message(Command("rules"))
@@ -203,7 +217,7 @@ async def rules(message: Message):
         "4. Отправь подарок через /gift и закончи /finishgift.\n"
         "5. Подарки доставляются 1 января 2027 года в 00:00 по Москве.\n"
         "6. Тайные Санты раскрываются 2 января 2027 года в 00:00 по Москве.\n"
-        "Не раскрывай получателя заранее!"
+        "Не раскрывай получателя заранее!", reply_markup=MAIN_MENU
     )
 
 
@@ -276,7 +290,7 @@ async def myrecipient(message: Message):
         await message.answer("Жеребьёвка ещё не проведена.")
         return
     name = db.execute("SELECT name FROM users WHERE id=?", (row[0],)).fetchone()
-    await message.answer(f"ТВОЙ ПОЛУЧАТЕЛЬ:\n\n{name[0]}\n\nСохраняй тайну!")
+    await message.answer(f"ТВОЙ ПОЛУЧАТЕЛЬ:\n\n{name[0]}\n\nСохраняй тайну!", reply_markup=MAIN_MENU)
 
 
 # WISHLISTS
@@ -324,6 +338,7 @@ async def gift(message: Message):
     await message.answer(
         "РЕЖИМ ПОДАРКА ВКЛЮЧЁН!\nОтправляй текст, фото, видео, GIF, документы, аудио, голосовые и стикеры.\n"
         "Можно несколько сообщений. Закончив, нажми /finishgift.\n"
+        "Отдельное поздравление можно добавить через /note текст.\n"
         "Подарок будет анонимно доставлен 1 января 2027 года в 00:00 по Москве."
     )
 
@@ -366,6 +381,113 @@ async def mygifts(message: Message):
         (uid,)
     ).fetchone()[0]
     await message.answer(f"Отправлено сообщений: {sent}\nПолучено сообщений: {received}")
+
+
+# EXTRA PARTICIPANT FEATURES
+@dp.message(Command("calendar"))
+async def calendar(message: Message):
+    now = datetime.now(TZ)
+    delivery_delta = DELIVERY_AT - now
+    reveal_delta = REVEAL_AT - now
+    def remaining(delta):
+        if delta.total_seconds() <= 0:
+            return "уже наступило"
+        days = delta.days
+        hours = delta.seconds // 3600
+        return f"{days} дн. {hours} ч."
+    await message.answer(
+        "НОВОГОДНИЙ КАЛЕНДАРЬ\n\n"
+        f"До доставки подарков: {remaining(delivery_delta)}\n"
+        "1 января 2027, 00:00 по Москве\n\n"
+        f"До раскрытия Тайных Сант: {remaining(reveal_delta)}\n"
+        "2 января 2027, 00:00 по Москве",
+        reply_markup=MAIN_MENU,
+    )
+
+
+@dp.message(Command("note"))
+async def secret_note(message: Message):
+    uid = message.from_user.id
+    row = db.execute("SELECT recipient FROM users WHERE id=?", (uid,)).fetchone()
+    if not row or not row[0] or setting("draw_done") != "1":
+        await message.answer("Эта функция станет доступна после жеребьёвки.")
+        return
+    note = arg(message)
+    if not note:
+        current = db.execute("SELECT note FROM notes WHERE sender=?", (uid,)).fetchone()
+        await message.answer(
+            ("Твоя тайная записка:\n" + current[0] if current else "Записки пока нет.")
+            + "\n\nДобавить или заменить: /note текст поздравления"
+        )
+        return
+    if datetime.now(TZ) >= DELIVERY_AT:
+        await message.answer("Приём записок завершён.")
+        return
+    db.execute("INSERT OR REPLACE INTO notes (sender,note) VALUES (?,?)", (uid, note[:1000]))
+    db.commit()
+    await message.answer("Тайная записка сохранена. Она будет доставлена анонимно вместе с подарком.", reply_markup=MAIN_MENU)
+
+
+@dp.message(F.text == "🎄 Мой статус")
+async def menu_status(message: Message):
+    uid = message.from_user.id
+    user = db.execute("SELECT gift_mode FROM users WHERE id=?", (uid,)).fetchone()
+    if not user:
+        await message.answer("Ты ещё не зарегистрирован. Нажми /start.", reply_markup=MAIN_MENU)
+        return
+    total, delivered = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(delivered),0) FROM gifts WHERE sender=?", (uid,)
+    ).fetchone()
+    wish = db.execute("SELECT 1 FROM wishlists WHERE user_id=?", (uid,)).fetchone()
+    reg = "открыта" if setting("registration_open") == "1" else "закрыта"
+    draw = "проведена" if setting("draw_done") == "1" else "ожидается"
+    await message.answer(
+        f"ТВОЙ СТАТУС\nРегистрация: {reg}\nЖеребьёвка: {draw}\n"
+        f"Вишлист: {'заполнен' if wish else 'не заполнен'}\n"
+        f"Режим отправки: {'включён' if user[0] else 'выключен'}\n"
+        f"Сообщений в подарке: {total}\nДоставлено: {delivered}",
+        reply_markup=MAIN_MENU,
+    )
+
+
+@dp.message(F.text == "🎁 Мой получатель")
+async def menu_recipient(message: Message):
+    await myrecipient(message)
+
+
+@dp.message(F.text == "💌 Мой вишлист")
+async def menu_wishlist(message: Message):
+    await wishlist(message)
+
+
+@dp.message(F.text == "📦 Отправить подарок")
+async def menu_gift(message: Message):
+    await gift(message)
+
+
+@dp.message(F.text == "✉️ Тайная записка")
+async def menu_note(message: Message):
+    await secret_note(message)
+
+
+@dp.message(F.text == "🗓 Новогодний календарь")
+async def menu_calendar(message: Message):
+    await calendar(message)
+
+
+@dp.message(F.text == "🔮 Предсказание")
+async def menu_fortune(message: Message):
+    await fortune(message)
+
+
+@dp.message(F.text == "📜 Правила")
+async def menu_rules(message: Message):
+    await rules(message)
+
+
+@dp.message(F.text == "❓ Помощь")
+async def menu_help(message: Message):
+    await help_cmd(message)
 
 
 # RESET DRAW — preserve participants, block if gifts exist
@@ -420,6 +542,31 @@ async def participants(message: Message):
     await send_long(message.chat.id, "\n\n".join(lines))
 
 
+@dp.message(Command("readiness"))
+async def readiness(message: Message):
+    if not await admin_check(message):
+        return
+    rows = db.execute("""
+        SELECT u.id,u.name,u.username,
+               CASE WHEN w.user_id IS NULL THEN 0 ELSE 1 END,
+               COUNT(g.id), COALESCE(SUM(g.delivered),0)
+        FROM users u
+        LEFT JOIN wishlists w ON w.user_id=u.id
+        LEFT JOIN gifts g ON g.sender=u.id
+        GROUP BY u.id ORDER BY u.name
+    """).fetchall()
+    if not rows:
+        await message.answer("Участников пока нет.")
+        return
+    lines = [f"ГОТОВНОСТЬ УЧАСТНИКОВ ({len(rows)}/{MAX_PARTICIPANTS})", ""]
+    for uid,name,username,has_wish,gifts_count,delivered in rows:
+        lines.append(
+            f"{name} (ID {uid})\n"
+            f"Вишлист: {'есть' if has_wish else 'нет'} | Подарок: {'отправлен' if delivered else ('подготовлен' if gifts_count else 'не отправлен')}"
+        )
+    await send_long(message.chat.id, "\n\n".join(lines))
+
+
 @dp.message(Command("remove"))
 async def remove(message: Message):
     if not await admin_check(message):
@@ -452,11 +599,15 @@ async def admin(message: Message):
         return
     senders = db.execute("SELECT COUNT(DISTINCT sender) FROM gifts").fetchone()[0]
     gifts = db.execute("SELECT COUNT(*) FROM gifts").fetchone()[0]
+    wishes = db.execute("SELECT COUNT(*) FROM wishlists").fetchone()[0]
+    ready = db.execute("SELECT COUNT(DISTINCT sender) FROM gifts").fetchone()[0]
     await message.answer(
         f"ADMIN PANEL\nУчастники: {count_users()}/{MAX_PARTICIPANTS}\n"
         f"Регистрация: {'открыта' if setting('registration_open')=='1' else 'закрыта'}\n"
         f"Жеребьёвка: {'проведена' if setting('draw_done')=='1' else 'не проведена'}\n"
-        f"Отправителей подарков: {senders}\nСообщений-подарков: {gifts}"
+        f"Заполнено вишлистов: {wishes}/{count_users()}\n"
+        f"Отправителей подарков: {ready}/{count_users()}\nСообщений-подарков: {gifts}\n"
+        "Подробно: /readiness"
     )
 
 
@@ -576,15 +727,51 @@ async def deliver_gifts():
         except Exception:
             failed = True
             log.exception("Delivery failed for gift %s", gift_id)
+    # Deliver each anonymous note after the corresponding gift messages.
+    note_rows = db.execute("""
+        SELECT n.sender,n.note,u.recipient
+        FROM notes n JOIN users u ON u.id=n.sender
+        LEFT JOIN note_delivery nd ON nd.sender=n.sender
+        WHERE COALESCE(nd.delivered,0)=0
+    """).fetchall()
+    for sender, note, receiver in note_rows:
+        try:
+            await bot.send_message(receiver, "ТАЙНАЯ ЗАПИСКА ОТ ТВОЕГО САНТЫ:\n\n" + note)
+            db.execute("INSERT OR REPLACE INTO note_delivery (sender,delivered) VALUES (?,1)", (sender,))
+            db.commit()
+        except Exception:
+            failed = True
+            log.exception("Secret note delivery failed for %s", sender)
     if not failed:
         set_setting("delivery_done", "1")
         log.info("Gift delivery completed")
+
+
+async def send_gift_reminder(day_key, text):
+    if setting("reminder_" + day_key) == "1" or setting("draw_done") != "1":
+        return
+    senders = {r[0] for r in db.execute("SELECT DISTINCT sender FROM gifts").fetchall()}
+    ids = [r[0] for r in db.execute("SELECT id FROM users").fetchall()]
+    for uid in ids:
+        if uid in senders:
+            continue
+        try:
+            await bot.send_message(uid, text, reply_markup=MAIN_MENU)
+        except Exception:
+            log.exception("Reminder failed for %s", uid)
+    set_setting("reminder_" + day_key, "1")
 
 
 async def scheduler():
     while True:
         try:
             now = datetime.now(TZ)
+            if now >= datetime(2026, 12, 29, 12, 0, tzinfo=TZ):
+                await send_gift_reminder("3days", "Напоминание: до отправки подарков осталось 3 дня. Если ещё не подготовил подарок, самое время!")
+            if now >= datetime(2026, 12, 31, 12, 0, tzinfo=TZ):
+                await send_gift_reminder("1day", "Напоминание: подарки будут доставлены уже завтра, 1 января в 00:00 по Москве. Не забудь отправить свой подарок!")
+            if now >= datetime(2026, 12, 31, 20, 0, tzinfo=TZ) and now < DELIVERY_AT:
+                await send_gift_reminder("today", "До доставки подарков осталось 4 часа! Проверь, что ты отправил всё необходимое.")
             if now >= DELIVERY_AT and setting("delivery_done") != "1":
                 await deliver_gifts()
             if now >= REVEAL_AT and setting("reveal_done") != "1":
