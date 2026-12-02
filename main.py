@@ -47,6 +47,10 @@ CREATE TABLE IF NOT EXISTS note_delivery (sender INTEGER PRIMARY KEY, delivered 
 """)
 db.commit()
 
+BACKUP_DIR = Path(db_path).parent / "backups"
+BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+BACKUP_RETENTION_DAYS = 14
+
 
 def setting(key):
     row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -56,6 +60,46 @@ def setting(key):
 def set_setting(key, value):
     db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, str(value)))
     db.commit()
+
+
+def create_database_backup(label="manual"):
+    """Create a consistent SQLite snapshot on the persistent Railway volume."""
+    db.commit()
+    stamp = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
+    safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)[:30]
+    final_path = BACKUP_DIR / f"santa_{stamp}_{safe_label}.db"
+    temp_path = BACKUP_DIR / (final_path.name + ".tmp")
+    try:
+        backup_db = sqlite3.connect(str(temp_path), timeout=30)
+        try:
+            db.backup(backup_db)
+            check = backup_db.execute("PRAGMA integrity_check").fetchone()
+            if not check or check[0] != "ok":
+                raise RuntimeError(f"Backup integrity check failed: {check}")
+        finally:
+            backup_db.close()
+        os.replace(temp_path, final_path)
+        # Keep only the newest configured number of backup files.
+        backups = sorted(
+            BACKUP_DIR.glob("santa_*.db"),
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        )
+        for old_backup in backups[BACKUP_RETENTION_DAYS:]:
+            try:
+                old_backup.unlink()
+            except OSError:
+                log.exception("Could not remove old backup %s", old_backup)
+        set_setting("last_backup", final_path.name)
+        set_setting("last_backup_at", datetime.now(TZ).isoformat())
+        log.info("Database backup created: %s", final_path)
+        return final_path
+    finally:
+        if temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                log.exception("Could not remove temporary backup %s", temp_path)
 
 
 # On upgrade, keep registration open unless a previous manual setting exists.
@@ -236,6 +280,12 @@ async def draw(message: Message):
     if len(ids) < 2:
         await message.answer("Нужно минимум 2 участника.")
         return
+    try:
+        backup_file = create_database_backup("before_draw")
+    except Exception:
+        log.exception("Pre-draw backup failed")
+        await message.answer("Не удалось создать резервную копию. Жеребьёвка НЕ проведена. Проверь Railway logs и попробуй снова.")
+        return
     random.SystemRandom().shuffle(ids)
     pairs = [(ids[(i+1) % len(ids)], giver) for i, giver in enumerate(ids)]
     db.execute("BEGIN IMMEDIATE")
@@ -252,7 +302,7 @@ async def draw(message: Message):
             await bot.send_message(uid, "ЖЕРЕБЬЁВКА ЗАВЕРШЕНА!\nНажми /myrecipient, чтобы узнать получателя. Сохраняй тайну!")
         except Exception:
             log.exception("Draw notification failed for %s", uid)
-    await message.answer(f"Жеребьёвка завершена. Участников: {len(ids)}.")
+    await message.answer(f"Жеребьёвка завершена. Участников: {len(ids)}.\nРезервная копия: {backup_file.name}")
 
 
 async def test_draw(message, title):
@@ -616,6 +666,54 @@ async def stats(message: Message):
     await admin(message)
 
 
+@dp.message(Command("backup"))
+async def backup_command(message: Message):
+    if not await admin_check(message):
+        return
+    try:
+        backup_file = create_database_backup("admin")
+        size_kb = backup_file.stat().st_size / 1024
+        await message.answer(
+            f"Резервная копия создана.\nФайл: {backup_file.name}\nРазмер: {size_kb:.1f} KB"
+        )
+    except Exception:
+        log.exception("Manual backup failed")
+        await message.answer("Не удалось создать резервную копию. Проверь Railway logs.")
+
+
+@dp.message(Command("emergency"))
+async def emergency(message: Message):
+    if not await admin_check(message):
+        return
+    users = count_users()
+    wishlists = db.execute("SELECT COUNT(*) FROM wishlists").fetchone()[0]
+    senders = db.execute("SELECT COUNT(DISTINCT sender) FROM gifts").fetchone()[0]
+    gift_messages = db.execute("SELECT COUNT(*) FROM gifts").fetchone()[0]
+    pending = db.execute("SELECT COUNT(*) FROM gifts WHERE delivered=0").fetchone()[0]
+    notes = db.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+    notes_pending = db.execute("""
+        SELECT COUNT(*) FROM notes n
+        LEFT JOIN note_delivery d ON d.sender=n.sender
+        WHERE COALESCE(d.delivered,0)=0
+    """).fetchone()[0]
+    db_size = Path(db_path).stat().st_size if Path(db_path).exists() else 0
+    last_backup = setting("last_backup_at") or "ещё не создавалась"
+    await message.answer(
+        "ЭКСТРЕННАЯ ПРОВЕРКА\n\n"
+        f"База данных: {'найдена' if Path(db_path).exists() else 'НЕ НАЙДЕНА'} ({db_size / 1024:.1f} KB)\n"
+        f"Участники: {users}/{MAX_PARTICIPANTS}\n"
+        f"Регистрация: {'открыта' if setting('registration_open') == '1' else 'закрыта'}\n"
+        f"Жеребьёвка: {'проведена' if setting('draw_done') == '1' else 'не проведена'}\n"
+        f"Вишлисты: {wishlists}/{users}\n"
+        f"Отправители подарков: {senders}/{users}\n"
+        f"Сообщения-подарки: {gift_messages} (ожидают доставки: {pending})\n"
+        f"Записки: {notes} (ожидают доставки: {notes_pending})\n"
+        f"Доставка завершена: {setting('delivery_done') == '1'}\n"
+        f"Раскрытие завершено: {setting('reveal_done') == '1'}\n"
+        f"Последняя резервная копия: {last_backup}"
+    )
+
+
 @dp.message(Command("announce"))
 async def announce(message: Message):
     if not await admin_check(message):
@@ -697,6 +795,13 @@ async def receive_gift(message: Message):
     if datetime.now(TZ) >= DELIVERY_AT:
         await message.answer("Приём подарков завершён.")
         return
+    already_saved = db.execute(
+        "SELECT 1 FROM gifts WHERE sender=? AND chat_id=? AND message_id=?",
+        (message.from_user.id, message.chat.id, message.message_id),
+    ).fetchone()
+    if already_saved:
+        await message.answer("Это сообщение уже сохранено в твоём подарке.")
+        return
     db.execute(
         "INSERT INTO gifts (sender,chat_id,message_id,delivered) VALUES (?,?,?,0)",
         (message.from_user.id, message.chat.id, message.message_id)
@@ -766,6 +871,14 @@ async def scheduler():
     while True:
         try:
             now = datetime.now(TZ)
+            if now.hour >= 3:
+                backup_day = now.strftime("%Y%m%d")
+                if setting("daily_backup_" + backup_day) != "1":
+                    try:
+                        create_database_backup("daily")
+                        set_setting("daily_backup_" + backup_day, "1")
+                    except Exception:
+                        log.exception("Daily database backup failed")
             if now >= datetime(2026, 12, 29, 12, 0, tzinfo=TZ):
                 await send_gift_reminder("3days", "Напоминание: до отправки подарков осталось 3 дня. Если ещё не подготовил подарок, самое время!")
             if now >= datetime(2026, 12, 31, 12, 0, tzinfo=TZ):
