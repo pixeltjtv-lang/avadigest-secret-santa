@@ -2,6 +2,7 @@ import os
 import asyncio
 import sqlite3
 import random
+import re
 import logging
 from pathlib import Path
 from datetime import datetime
@@ -247,7 +248,8 @@ async def help_cmd(message: Message):
             "/redraw или /resetdraw — сброс настоящей жеребьёвки\n"
             "/pairs — все пары\n/participants — список участников\n/readiness — готовность к подаркам\n"
             "/remove ID — удалить участника\n/admin /stats — статистика\n"
-            "/announce ТЕКСТ — рассылка\n/reveal — раскрытие после 2 января\n"
+            "/announce ТЕКСТ — рассылка\n/backup — создать резервную копию\n"
+            "/emergency — экстренная проверка состояния\n/reveal — раскрытие после 2 января\n"
         )
     await message.answer(s, reply_markup=MAIN_MENU)
 
