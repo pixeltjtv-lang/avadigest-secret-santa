@@ -56,6 +56,34 @@ CREATE TABLE IF NOT EXISTS daily_messages (
  message_text TEXT NOT NULL,
  UNIQUE(sender_id, direction, sent_date)
 );
+CREATE TABLE IF NOT EXISTS fortune_history (
+ user_id INTEGER NOT NULL, fortune_index INTEGER NOT NULL,
+ used_at TEXT NOT NULL, PRIMARY KEY(user_id, fortune_index)
+);
+CREATE TABLE IF NOT EXISTS cozy_history (
+ user_id INTEGER NOT NULL, task_index INTEGER NOT NULL,
+ used_date TEXT NOT NULL, PRIMARY KEY(user_id, task_index)
+);
+CREATE TABLE IF NOT EXISTS snowballs (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, sender_id INTEGER NOT NULL,
+ recipient_id INTEGER NOT NULL, sent_date TEXT NOT NULL, message_text TEXT NOT NULL,
+ UNIQUE(sender_id, sent_date)
+);
+CREATE TABLE IF NOT EXISTS compliment_assignments (
+ sender_id INTEGER NOT NULL, target_id INTEGER NOT NULL,
+ assigned_date TEXT NOT NULL, sent INTEGER DEFAULT 0,
+ message_text TEXT, PRIMARY KEY(sender_id, assigned_date)
+);
+CREATE TABLE IF NOT EXISTS compliment_target_history (
+ sender_id INTEGER NOT NULL, target_id INTEGER NOT NULL,
+ PRIMARY KEY(sender_id, target_id)
+);
+CREATE TABLE IF NOT EXISTS elf_history (
+ day TEXT PRIMARY KEY, user_id INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'rotation'
+);
+CREATE TABLE IF NOT EXISTS elf_rotation (
+ user_id INTEGER PRIMARY KEY, selected_at TEXT NOT NULL
+);
 """)
 db.commit()
 
@@ -130,6 +158,7 @@ MAIN_MENU = ReplyKeyboardMarkup(
         [KeyboardButton(text="✉️ Тайная записка"), KeyboardButton(text="🗓 Новогодний календарь")],
         [KeyboardButton(text="💬 Написать своему Санте"), KeyboardButton(text="💬 Написать получателю")],
         [KeyboardButton(text="🔮 Предсказание"), KeyboardButton(text="📜 Правила"), KeyboardButton(text="❓ Помощь")],
+        [KeyboardButton(text="❄️ Уют дня"), KeyboardButton(text="🧝 Эльф дня")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Выбери действие…",
@@ -235,7 +264,7 @@ async def open_reg(message: Message):
     if not await admin_check(message):
         return
     if setting("draw_done") == "1":
-        await message.answer("Жеребьёвка уже проведена. Для сброса используй /redraw.")
+        await message.answer("Жеребьёвка уже проведена. Повторный запуск заблокирован, чтобы сохранить существующие пары.")
         return
     n = count_users()
     if n >= MAX_PARTICIPANTS:
@@ -583,9 +612,17 @@ async def send_anonymous_daily_message(message: Message, direction: str):
                 "Следующее можно отправить после 00:00 по московскому времени."
             )
             return
+        # users.recipient maps giver -> receiver. Sender is the receiver's
+        # actual Secret Santa exactly when sender's row points to receiver.
+        is_actual_santa = db.execute(
+            "SELECT 1 FROM users WHERE id=? AND recipient=?",
+            (uid, target[0]),
+        ).fetchone() is not None
+        origin = ("от твоего Тайного Санты" if is_actual_santa
+                  else "от одного из участников Тайного Санты")
         await bot.send_message(
             target[0],
-            "💌 ТЕБЕ ПРИШЛО АНОНИМНОЕ СООБЩЕНИЕ ОТ ТВОЕГО ТАЙНОГО САНТЫ:\n\n" + text
+            f"💌 ТЕБЕ ПРИШЛО АНОНИМНОЕ СООБЩЕНИЕ {origin.upper()}:\n\n" + text
         )
         db.commit()
     except Exception:
@@ -722,24 +759,25 @@ async def menu_message_recipient(message: Message):
     await message.answer("Чтобы написать своему получателю, отправь:\n/torecipient текст сообщения")
 
 
+@dp.message(F.text == "❄️ Уют дня")
+async def menu_cozy(message: Message):
+    await cozy(message)
+
+@dp.message(F.text == "🧝 Эльф дня")
+async def menu_elf(message: Message):
+    day=datetime.now(TZ).date().isoformat()
+    row=db.execute("SELECT user_id FROM elf_history WHERE day=?",(day,)).fetchone()
+    if not row: await message.answer("Эльф дня ещё не выбран."); return
+    person=db.execute("SELECT name,username FROM users WHERE id=?",(row[0],)).fetchone()
+    label='@'+person[1] if person and person[1] else (person[0] if person else 'участник')
+    await message.answer("Сегодняшний эльф: "+label)
+
 # RESET DRAW — preserve participants, block if gifts exist
 @dp.message(Command("redraw", "resetdraw"))
 async def redraw(message: Message):
     if not await admin_check(message):
         return
-    if setting("draw_done") != "1":
-        await message.answer("Жеребьёвка ещё не проводилась.")
-        return
-    gifts = db.execute("SELECT COUNT(*) FROM gifts").fetchone()[0]
-    active = db.execute("SELECT COUNT(*) FROM users WHERE gift_mode=1").fetchone()[0]
-    if gifts or active:
-        await message.answer(f"Сброс заблокирован: сохранённых сообщений {gifts}, активных режимов {active}.")
-        return
-    db.execute("UPDATE users SET recipient=NULL,gift_mode=0")
-    db.commit()
-    set_setting("draw_done", "0")
-    set_setting("registration_open", "0")
-    await message.answer("Жеребьёвка сброшена. Участники сохранены. Регистрация закрыта.")
+    await message.answer("Сброс жеребьёвки отключён для сохранения уже назначенных пар. Изменения возможны только вручную после отдельного резервного копирования.")
 
 
 # ADMIN TOOLS
@@ -963,19 +1001,200 @@ async def announce(message: Message):
     await message.answer(f"Рассылка завершена. Успешно: {sent}, ошибки: {failed}.")
 
 
-# FUN AND REVEAL
-FORTUNES = [
-    "В новом году тебя ждёт приятный сюрприз.",
-    "Скоро исполнится маленькое желание, которое ты давно откладывал.",
-    "Тебя ждёт знакомство, которое подарит много поводов улыбаться.",
-    "В новом году смелая идея приведёт к удачному результату.",
-    "Самый тёплый момент года может начаться с обычного сообщения."
+# DAILY COMMUNITY FEATURES. All dates use Europe/Moscow.
+COZY_TASKS = [
+"Сделай себе любимый горячий напиток и выпей его без спешки.","Включи песню, которая мгновенно поднимает настроение.","Напиши человеку, по которому соскучился.","Устрой себе 15 минут без телефона.","Посмотри на небо и найди в нём что-нибудь красивое.",
+"Зажги гирлянду или свечу и побудь в уютной атмосфере.","Приготовь маленький вкусный перекус.","Пересмотри фото, которое вызывает приятные воспоминания.","Сделай небольшую уборку одного уютного уголка.","Надень самую комфортную домашнюю одежду.",
+"Поставь любимый зимний трек и потанцуй под него.","Похвали себя за одну вещь, которую сделал сегодня.","Почитай несколько страниц книги или комикса.","Завернись в плед и устрой короткий отдых.","Отправь кому-нибудь доброе сообщение.",
+"Попробуй новый вкус чая или какао.","Сделай растяжку в течение пяти минут.","Послушай звуки дождя, снега или спокойную музыку.","Приготовь или закажи блюдо, которое давно хотелось.","Составь короткий список приятных ожиданий.",
+"Найди смешной мем и поделись им.","Проветри комнату и поменяй атмосферу вокруг себя.","Нарисуй что-нибудь, даже если это будут каракули.","Сделай комплимент самому себе.","Устрой мини-киновечер с любимым фильмом.",
+"Напиши три вещи, за которые благодарен этому дню.","Сделай паузу и подыши спокойно одну минуту.","Выбери фото и поставь его на заставку.","Позаботься о растении или домашнем питомце.","Попробуй лечь спать чуть раньше.",
+"Вспомни смешной момент этого года.","Сделай кому-нибудь небольшой сюрприз.","Посмотри короткое видео, которое давно откладывал.","Разбери одну маленькую стопку вещей.","Устрой себе прогулку хотя бы на десять минут.",
+"Собери плейлист для хорошего настроения.","Напиши себе доброе пожелание на завтра.","Попробуй новый рецепт или необычное сочетание продуктов.","Сделай несколько фотографий красивых мелочей вокруг.","Проведи вечер с приглушённым светом.",
+"Поблагодари человека, который недавно тебе помог.","Выбери одну задачу и спокойно заверши её.","Проведи пять минут в тишине.","Посмотри любимую серию любимого сериала.","Сделай себе маленький подарок без повода.",
+"Поменяй порядок мелочей на рабочем столе.","Напиши список мест, куда хочется съездить.","Отправь близкому человеку голосовое с хорошими новостями.","Устрой цифровую паузу на полчаса.","Выбери одну вещь, которая сделает завтрашнее утро приятнее.",
+"Вспомни свою маленькую победу и отметь её.","Проведи время за творчеством ради удовольствия.","Послушай целый альбом, не переключая треки.","Сделай доброе дело анонимно.","Позволь себе сегодня ничего не успеть сверх необходимого."
 ]
 
+@dp.message(Command("cozy"))
+async def cozy(message: Message):
+    uid = message.from_user.id
+    today = datetime.now(TZ).date().isoformat()
+    row = db.execute("SELECT task_index FROM cozy_history WHERE user_id=? AND used_date=?", (uid, today)).fetchone()
+    if row:
+        await message.answer("ТВОЁ УЮТНОЕ ЗАДАНИЕ НА СЕГОДНЯ:\n\n" + COZY_TASKS[row[0]])
+        return
+    used = {r[0] for r in db.execute("SELECT task_index FROM cozy_history WHERE user_id=?", (uid,)).fetchall()}
+    available = [i for i in range(len(COZY_TASKS)) if i not in used]
+    if not available:
+        db.execute("DELETE FROM cozy_history WHERE user_id=?", (uid,))
+        db.commit()
+        available = list(range(len(COZY_TASKS)))
+    idx = random.choice(available)
+    db.execute("INSERT INTO cozy_history(user_id,task_index,used_date) VALUES(?,?,?)", (uid, idx, today)); db.commit()
+    await message.answer("ТВОЁ УЮТНОЕ ЗАДАНИЕ НА СЕГОДНЯ:\n\n" + COZY_TASKS[idx])
+
+@dp.message(Command("snowball"))
+async def snowball(message: Message):
+    uid = message.from_user.id
+    if not registered(uid):
+        await message.answer("Сначала зарегистрируйся через /start."); return
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) < 3:
+        await message.answer("Формат: /snowball @username текст сообщения\nМожно также указать Telegram ID."); return
+    target_arg, text = parts[1], parts[2].strip()
+    if len(text) > 300:
+        await message.answer("Максимум 300 символов."); return
+    if target_arg.startswith('@'):
+        row = db.execute("SELECT id FROM users WHERE lower(username)=lower(?)", (target_arg[1:],)).fetchone()
+    elif target_arg.isdigit():
+        row = db.execute("SELECT id FROM users WHERE id=?", (int(target_arg),)).fetchone()
+    else:
+        row = None
+    if not row:
+        await message.answer("Не нашёл зарегистрированного участника. Он должен хотя бы один раз запустить бота через /start."); return
+    target = row[0]
+    if target == uid:
+        await message.answer("Нельзя отправить снежок самому себе."); return
+    today = datetime.now(TZ).date().isoformat()
+    if db.execute("SELECT 1 FROM snowballs WHERE sender_id=? AND sent_date=?", (uid,today)).fetchone():
+        await message.answer("Сегодня ты уже отправлял снежок. Следующий будет доступен после 00:00 МСК."); return
+    try:
+        await bot.send_message(target, "❄️ ТЕБЕ ПРИЛЕТЕЛ АНОНИМНЫЙ СНЕЖОК:\n\n" + text)
+        db.execute("INSERT INTO snowballs(sender_id,recipient_id,sent_date,message_text) VALUES(?,?,?,?)", (uid,target,today,text)); db.commit()
+    except Exception:
+        db.rollback(); await message.answer("Не удалось доставить снежок. Возможно, участник ещё не открыл личный чат с ботом."); return
+    await message.answer("Снежок отправлен анонимно!")
+
+@dp.message(Command("secretcompliment"))
+async def secret_compliment(message: Message):
+    uid = message.from_user.id
+    if not registered(uid):
+        await message.answer("Сначала зарегистрируйся через /start."); return
+    today = datetime.now(TZ).date().isoformat()
+    existing = db.execute("SELECT target_id,sent FROM compliment_assignments WHERE sender_id=? AND assigned_date=?", (uid,today)).fetchone()
+    if existing:
+        target, sent = existing
+        if sent:
+            await message.answer("Сегодня ты уже отправил тайный комплимент. Новое задание будет завтра.")
+        else:
+            await message.answer(f"ТВОЁ ТАЙНОЕ ЗАДАНИЕ: напиши комплимент участнику @{(db.execute('SELECT username FROM users WHERE id=?',(target,)).fetchone() or ('участнику',))[0] or 'участнику'}.\nОтправь его командой /sendcompliment текст")
+        return
+    all_targets = [r[0] for r in db.execute("SELECT id FROM users WHERE id<>?", (uid,)).fetchall()]
+    used = {r[0] for r in db.execute("SELECT target_id FROM compliment_target_history WHERE sender_id=?", (uid,)).fetchall()}
+    choices = [x for x in all_targets if x not in used]
+    if not choices:
+        db.execute("DELETE FROM compliment_target_history WHERE sender_id=?", (uid,)); db.commit(); choices = all_targets
+    random.shuffle(choices)
+    for target in choices:
+        try:
+            await bot.get_chat(target)
+            db.execute("INSERT INTO compliment_assignments(sender_id,target_id,assigned_date,sent) VALUES(?,?,?,0)", (uid,target,today))
+            db.execute("INSERT OR IGNORE INTO compliment_target_history(sender_id,target_id) VALUES(?,?)", (uid,target)); db.commit()
+            user = db.execute("SELECT username,name FROM users WHERE id=?", (target,)).fetchone()
+            label = '@'+user[0] if user and user[0] else (user[1] if user else 'участнику')
+            await message.answer(f"ТВОЁ ТАЙНОЕ ЗАДАНИЕ: напиши искренний комплимент участнику {label}.\n\nОтправь его командой:\n/sendcompliment текст")
+            return
+        except Exception:
+            continue
+    await message.answer("Не удалось найти участника, которому бот может доставить сообщение. Попробуй завтра.")
+
+@dp.message(Command("sendcompliment"))
+async def send_compliment(message: Message):
+    uid = message.from_user.id; today = datetime.now(TZ).date().isoformat(); text = arg(message)
+    if not text:
+        await message.answer("Формат: /sendcompliment твой комплимент"); return
+    if len(text) > 500:
+        await message.answer("Максимум 500 символов."); return
+    assignment = db.execute("SELECT target_id,sent FROM compliment_assignments WHERE sender_id=? AND assigned_date=?", (uid,today)).fetchone()
+    if not assignment or assignment[1]:
+        await message.answer("У тебя нет активного задания на комплимент. Используй /secretcompliment."); return
+    lowered = text.casefold()
+    if any(w in lowered for w in ["идиот", "тварь", "урод", "ненавижу", "убью", "шлюха", "сука"]):
+        await message.answer("Такой текст не подходит для тайного комплимента. Напиши доброжелательное сообщение."); return
+    try:
+        await bot.send_message(assignment[0], "💌 ТЕБЕ ПРИШЁЛ АНОНИМНЫЙ КОМПЛИМЕНТ:\n\n" + text)
+        db.execute("UPDATE compliment_assignments SET sent=1,message_text=? WHERE sender_id=? AND assigned_date=?", (text,uid,today)); db.commit()
+    except Exception:
+        await message.answer("Не удалось доставить комплимент. Твоё задание сохранено, попробуй позже."); return
+    await message.answer("Твой тайный комплимент доставлен!")
+
+async def run_daily_elf(day):
+    if db.execute("SELECT 1 FROM elf_history WHERE day=?", (day,)).fetchone(): return
+    ids = [r[0] for r in db.execute("SELECT id FROM users ORDER BY id").fetchall()]
+    if not ids: return
+    used = {r[0] for r in db.execute("SELECT user_id FROM elf_rotation").fetchall()}
+    available = [uid for uid in ids if uid not in used]
+    if not available:
+        db.execute("DELETE FROM elf_rotation"); db.commit(); available = ids[:]
+    chosen = random.choice(available)
+    db.execute("INSERT INTO elf_history(day,user_id,source) VALUES(?,?,?)", (day,chosen,'rotation'))
+    db.execute("INSERT OR REPLACE INTO elf_rotation(user_id,selected_at) VALUES(?,?)", (chosen,day)); db.commit()
+    await announce_elf(day, chosen)
+
+async def announce_elf(day, chosen):
+    name = db.execute("SELECT name,username FROM users WHERE id=?", (chosen,)).fetchone()
+    display = ('@'+name[1]) if name and name[1] else (name[0] if name else 'участник')
+    for (uid,) in db.execute("SELECT id FROM users").fetchall():
+        try: await bot.send_message(uid, f"🧝 ЭЛЬФ ДНЯ — {display}!\nСегодня именно он/она отвечает за маленькое новогоднее волшебство.")
+        except Exception: log.warning("Elf announcement could not reach %s", uid)
+    try: await bot.send_message(chosen, "🧝 Сегодня ты ЭЛЬФ ДНЯ! Придумай маленькое доброе действие для сообщества.")
+    except Exception: log.warning("Elf direct notification failed for %s", chosen)
+
+@dp.message(Command("elf"))
+async def elf_today(message: Message):
+    day = datetime.now(TZ).date().isoformat()
+    row = db.execute("SELECT user_id FROM elf_history WHERE day=?", (day,)).fetchone()
+    if not row:
+        await message.answer("Эльф дня ещё не выбран. Обычно он определяется автоматически в 00:00 по Москве.")
+        return
+    person = db.execute("SELECT name,username FROM users WHERE id=?", (row[0],)).fetchone()
+    label = '@' + person[1] if person and person[1] else (person[0] if person else 'участник')
+    await message.answer("Сегодняшний эльф дня: " + label)
+
+@dp.message(Command("setelf"))
+async def set_elf(message: Message):
+    if not await admin_check(message): return
+    target_arg = arg(message).split()[0] if arg(message) else ""
+    if target_arg.startswith('@'):
+        row = db.execute("SELECT id FROM users WHERE lower(username)=lower(?)", (target_arg[1:],)).fetchone()
+    elif target_arg.isdigit(): row = db.execute("SELECT id FROM users WHERE id=?", (int(target_arg),)).fetchone()
+    else: row = None
+    if not row:
+        await message.answer("Формат: /setelf @username или /setelf Telegram_ID (только зарегистрированные участники)."); return
+    today = datetime.now(TZ).date().isoformat(); chosen = row[0]
+    db.execute("INSERT OR REPLACE INTO elf_history(day,user_id,source) VALUES(?,?,?)", (today,chosen,'admin'))
+    db.execute("INSERT OR REPLACE INTO elf_rotation(user_id,selected_at) VALUES(?,?)", (chosen,today)); db.commit()
+    await announce_elf(today,chosen)
+    await message.answer("Эльф дня назначен, личные уведомления отправлены участникам.")
+
+@dp.message(Command("elfhistory"))
+async def elf_history(message: Message):
+    rows = db.execute("SELECT day,user_id,source FROM elf_history ORDER BY day DESC LIMIT 30").fetchall()
+    if not rows: await message.answer("История эльфов пока пуста."); return
+    lines=[]
+    for day,uid,source in rows:
+        row=db.execute("SELECT name,username FROM users WHERE id=?",(uid,)).fetchone()
+        label='@'+row[1] if row and row[1] else (row[0] if row else str(uid))
+        lines.append(f"{day}: {label}" + (" (назначен администратором)" if source=='admin' else ''))
+    await send_long(message.chat.id,"ИСТОРИЯ ЭЛЬФОВ ДНЯ:\\n"+"\\n".join(lines))
+
+# FUN AND REVEAL
+FORTUNES = ['В новом году тебя ждёт приятный сюрприз.', 'Скоро исполнится маленькое желание, которое ты давно откладывал.', 'Тебя ждёт знакомство, которое подарит много поводов улыбаться.', 'В новом году смелая идея приведёт к удачному результату.', 'Самый тёплый момент года может начаться с обычного сообщения.', 'Ты обнаружишь талант, который раньше недооценивал.', 'Одна случайная встреча окажется совсем не случайной.', 'Тебе удастся красиво завершить то, что давно висело незакрытым.', 'Впереди день, который захочется сохранить в памяти.', 'Кто-то заметит усилия, о которых ты никому не рассказывал.', 'Небольшая перемена сделает привычные дни приятнее.', 'Твоя смелость откроет дверь, возле которой ты давно стоишь.', 'В этом году у тебя появится повод собой гордиться.', 'Хорошая новость придёт в самый подходящий момент.', 'Ты найдёшь людей, рядом с которыми можно быть собой.', 'Скоро случайная идея превратится в отличный план.', 'Тебя ждёт разговор, после которого станет легче.', 'Один из твоих планов наконец сдвинется с места.', 'Ты получишь поддержку именно тогда, когда она понадобится.', 'В новом году будет больше поводов говорить себе «я смог». ', 'Твоё терпение принесёт результат.', 'Ты неожиданно окажешься в нужном месте в нужное время.', 'Впереди маленькое приключение с большой историей.', 'Кто-то приготовил для тебя добрые слова.', 'Ты научишься отпускать то, что давно перестало радовать.', 'Новый опыт подарит тебе уверенность.', 'В твоей жизни станет больше уютных вечеров.', 'Тебя ждёт возможность начать с чистого листа.', 'Одна давняя мечта станет гораздо ближе.', 'Ты встретишь человека, который вдохновит тебя.', 'В этом году ты чаще будешь выбирать себя без чувства вины.', 'Скоро появится причина широко улыбнуться.', 'Твоя доброта вернётся к тебе неожиданным способом.', 'Ты найдёшь решение там, где раньше видел тупик.', 'Впереди приятная поездка или новое место.', 'Тебя ждёт день, когда всё сложится удивительно легко.', 'Один комплимент запомнится надолго.', 'Ты сможешь превратить ошибку в полезный опыт.', 'В новом году станет больше ясности и меньше сомнений.', 'Тебе выпадет шанс попробовать то, на что раньше не решался.', 'Кто-то будет рад услышать именно твой голос.', 'Ты создашь что-то, чем захочется поделиться.', 'Впереди неожиданно тёплый жест от другого человека.', 'Твоё чувство юмора спасёт не один непростой день.', 'Ты найдёшь баланс между делами и отдыхом.', 'Одна дверь закроется, чтобы освободить место для лучшей.', 'Ты заметишь, как далеко уже продвинулся.', 'Вас с кем-то объединит общая маленькая радость.', 'Скоро появится повод устроить праздник без повода.', 'Тебя ждёт приятное совпадение.', 'В новом году ты позволишь себе больше спонтанности.', 'Ты услышишь слова, которые давно хотел услышать.', 'Твой следующий шаг окажется правильнее, чем кажется сейчас.', 'Впереди много маленьких побед.', 'Ты найдёшь вдохновение в самом обычном дне.', 'Кто-то оценит твою искренность.', 'В новом году у тебя будет больше историй, которыми хочется делиться.', 'Ты сможешь сказать «нет» лишнему и «да» важному.', 'Один уютный вечер станет началом хорошей традиции.', 'Тебя ждёт возможность удивить самого себя.', 'Всё хорошее, что ты вкладываешь в людей, не пропадает зря.']
 
 @dp.message(Command("fortune"))
 async def fortune(message: Message):
-    await message.answer("ТВОЁ НОВОГОДНЕЕ ПРЕДСКАЗАНИЕ:\n\n" + random.choice(FORTUNES))
+    uid = message.from_user.id
+    used = {row[0] for row in db.execute("SELECT fortune_index FROM fortune_history WHERE user_id=?", (uid,)).fetchall()}
+    available = [i for i in range(len(FORTUNES)) if i not in used]
+    if not available:
+        db.execute("DELETE FROM fortune_history WHERE user_id=?", (uid,))
+        db.commit()
+        available = list(range(len(FORTUNES)))
+    chosen = random.choice(available)
+    db.execute("INSERT INTO fortune_history(user_id,fortune_index,used_at) VALUES(?,?,?)", (uid, chosen, datetime.now(TZ).isoformat()))
+    db.commit()
+    await message.answer("ТВОЁ НОВОГОДНЕЕ ПРЕДСКАЗАНИЕ:\n\n" + FORTUNES[chosen])
 
 
 async def reveal_santas():
@@ -1096,6 +1315,8 @@ async def scheduler():
     while True:
         try:
             now = datetime.now(TZ)
+            if not db.execute("SELECT 1 FROM elf_history WHERE day=?", (now.date().isoformat(),)).fetchone():
+                await run_daily_elf(now.date().isoformat())
             if now.hour >= 3:
                 backup_day = now.strftime("%Y%m%d")
                 if setting("daily_backup_" + backup_day) != "1":
