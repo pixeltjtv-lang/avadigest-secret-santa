@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, FSInputFile
 
 # SETTINGS
 TOKEN = os.getenv("BOT_TOKEN")
@@ -290,7 +290,7 @@ async def help_cmd(message: Message):
             "/redraw или /resetdraw — сброс настоящей жеребьёвки\n"
             "/pairs — все пары\n/participants — список участников\n/readiness — готовность к подаркам\n"
             "/remove ID — удалить участника\n/admin /stats — статистика\n"
-            "/announce ТЕКСТ — рассылка\n/backup — создать резервную копию\n"
+            "/announce ТЕКСТ — рассылка\n/backup — создать резервную копию\n/exportdb — отправить копию базы администратору\n"
             "/emergency — экстренная проверка состояния\n"
             "/blockword СЛОВО — добавить запретное слово\n"
             "/unblockword СЛОВО — убрать запретное слово\n"
@@ -846,6 +846,49 @@ async def admin(message: Message):
 @dp.message(Command("stats"))
 async def stats(message: Message):
     await admin(message)
+
+
+@dp.message(Command("exportdb"))
+async def export_database_command(message: Message):
+    """Send the admin a consistent SQLite snapshot without changing draw data."""
+    if not await admin_check(message):
+        return
+
+    export_path = Path("/tmp") / f"santa_export_{datetime.now(TZ).strftime('%Y%m%d_%H%M%S')}.db"
+    export_db = None
+    try:
+        # Use SQLite's backup API so WAL data is included in a consistent snapshot.
+        db.commit()
+        export_db = sqlite3.connect(str(export_path), timeout=30)
+        db.backup(export_db)
+        check = export_db.execute("PRAGMA integrity_check").fetchone()
+        export_db.close()
+        export_db = None
+
+        if not check or check[0] != "ok":
+            raise RuntimeError(f"Export integrity check failed: {check}")
+
+        size_kb = export_path.stat().st_size / 1024
+        await message.answer_document(
+            FSInputFile(str(export_path), filename="santa_database_backup.db"),
+            caption=(
+                "Резервная копия базы данных Тайного Санты.\n"
+                f"Проверка SQLite: {check[0]}. Размер: {size_kb:.1f} KB.\n"
+                "Пары и записи в рабочей базе не изменялись."
+            ),
+        )
+        log.info("Database snapshot exported to admin %s (%s KB)", ADMIN_ID, size_kb)
+    except Exception:
+        log.exception("Database export failed")
+        await message.answer("Не удалось отправить копию базы. Рабочая база не удалялась и жеребьёвка не запускалась.")
+    finally:
+        if export_db is not None:
+            export_db.close()
+        try:
+            if export_path.exists():
+                export_path.unlink()
+        except OSError:
+            log.exception("Could not remove temporary database export %s", export_path)
 
 
 @dp.message(Command("backup"))
