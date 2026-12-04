@@ -739,7 +739,21 @@ async def menu_recipient(message: Message):
 
 @dp.message(F.text == "💌 Мой вишлист")
 async def menu_wishlist(message: Message):
-    await wishlist(message)
+    # A reply-keyboard button is not a /wishlist command.
+    # Never pass its label through wishlist(), because arg(message)
+    # would interpret "Мой вишлист" as new wishlist text and overwrite it.
+    uid = message.from_user.id
+    if not registered(uid):
+        await message.answer("Сначала зарегистрируйся через /start.", reply_markup=MAIN_MENU)
+        return
+    row = db.execute("SELECT wish FROM wishlists WHERE user_id=?", (uid,)).fetchone()
+    if row and row[0].strip():
+        await message.answer(f"Твои пожелания:\n{row[0]}", reply_markup=MAIN_MENU)
+    else:
+        await message.answer(
+            "Пожеланий пока нет. Добавь их командой:\n/wishlist текст твоих пожеланий",
+            reply_markup=MAIN_MENU,
+        )
 
 
 @dp.message(F.text == "📦 Отправить подарок")
